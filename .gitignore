@@ -18,3 +18,4 @@ eval/pairs.jsonl
 eval/candidates.jsonl
 eval/candidates.meta.json
 eval/results/
+.neon
