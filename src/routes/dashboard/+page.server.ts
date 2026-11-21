@@ -20,8 +20,8 @@ export const actions:Actions={
     const u=requireAdmin(locals,url,platform);const form=await request.formData();
     const title=String(form.get('title')??'').trim().slice(0,160);
     const question=String(form.get('question')??'').trim().slice(0,500);
-    const modeRaw=String(form.get('capture_mode')??'video');
-    const mode=isCaptureMode(modeRaw)?modeRaw:'video';
+    const modeRaw=String(form.get('capture_mode')??'audio');
+    const mode=isCaptureMode(modeRaw)?modeRaw:'audio';
     if(!title||!question)return fail(400,{message:translate(locals.locale,'dash.missing')});
     const sql=connect(platform);
     try{

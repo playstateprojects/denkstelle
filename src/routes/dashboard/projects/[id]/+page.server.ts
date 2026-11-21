@@ -2,70 +2,43 @@ import { error, fail, type PageServerLoad, type Actions } from '@sveltejs/kit';
 import { requireAdmin,requireProjectAccess } from '$lib/server/access';
 import {connect} from '$lib/server/db';
 import {notifyJobs} from '$lib/server/jobs';
-import {isCaptureMode,mediaBucket,maxGreetingBytes,greetingMime,mediaExtension} from '$lib/server/media';
-import {getActiveModel,loadPrompts} from '../../../../../worker/src/prompts';
+import {mediaBucket,maxGreetingBytes,greetingMime,mediaExtension} from '$lib/server/media';
+import {POSITIONS_VERSION} from '../../../../../worker/src/positions';
 import {contextFileKind,titleFromFilename,maxContextBytes,maxContextChars,maxContextDocs} from '$lib/context-text';
 import {ContextError,pdfPages,textPages,saveContext} from '$lib/server/context';
-import {z} from 'zod';
-import {Resend} from 'resend';
-import {config} from '$lib/server/db';
-import {translate} from '$lib/i18n';
-import {renderReport} from '$lib/project-report';
-import {loadReport} from '$lib/server/report';
-type ContextDoc={id:string;title:string;kind:string;status:string;size_bytes:number|null;created_at:string;analysis:{chars?:number;chunks?:number;pages?:number;extract?:boolean;cursor?:number;statements?:number}|null};
-type Insight={id:string;theme_id:string;title:string;description:string;evidence:{text:string;source_id:string;source:string;start_ms:number|null;page:number|null;from_text:boolean}[]};
+type ContextDoc={id:string;title:string;kind:string;status:string;size_bytes:number|null;created_at:string;analysis:{chars?:number;chunks?:number;pages?:number;extract?:boolean;cursor?:number;positions?:number}|null};
 export const load:PageServerLoad=async({params,locals,url,platform})=>{
   const u=requireAdmin(locals,url,platform);const sql=connect(platform);
   try{
     const project=await requireProjectAccess(sql,params.id,u.id);
-    const [sources,themes,highlights,reports,insights,contextDocs]=await Promise.all([
+    const [sources,tags,relations,contextDocs]=await Promise.all([
       // Only participant contributions: context documents are listed separately and must never be offered for reprocessing.
-      sql<{id:string;title:string;status:string;contributor_label:string|null;created_at:string;analysis:unknown;mime_type:string|null;kind:string}[]>`select id,title,status,contributor_label,created_at,analysis,mime_type,kind from sources where project_id=${params.id} and role='contribution' order by created_at desc limit 150`,
-      // source_count is INTERVIEWS only; text_count is how many of the theme's statements were read from the reference text.
-      sql<{id:string;name:string;description:string|null;source_count:number;text_count:number}[]>`select t.id,t.name,t.description,
-        count(distinct s.source_id) filter (where so.role='contribution')::int as source_count,
-        count(distinct s.id) filter (where so.role='context')::int as text_count
-        from themes t left join statement_themes st on st.theme_id=t.id left join statements s on s.id=st.statement_id left join sources so on so.id=s.source_id
-        where t.project_id=${params.id} group by t.id order by source_count desc, count(distinct s.id) desc, t.name limit 60`,
-      sql<{id:string;source_id:string;title:string;reason:string|null;start_ms:number;end_ms:number;status:string;clips:unknown}[]>`select h.id,h.source_id,h.title,h.reason,h.start_ms,h.end_ms,h.status,h.clips from highlights h join sources s on s.id=h.source_id where s.project_id=${params.id} order by h.created_at desc limit 50`,
-      sql<{report:unknown;created_at:string}[]>`select report,created_at from project_reports where project_id=${params.id} order by created_at desc limit 1`,
-      // Each insight with the statements it rests on, the recording each came from and where in it (earliest cited segment).
-      sql<Insight[]>`select i.id,i.theme_id,i.title,i.description,
-        coalesce(json_agg(json_build_object('text',st.text,'source_id',s.id,'source',s.title,'start_ms',
-          (select min(seg.start_ms) from statement_evidence e join source_segments seg on seg.id=e.segment_id where e.statement_id=st.id),
-          'page',(select min(seg.page_number) from statement_evidence e join source_segments seg on seg.id=e.segment_id where e.statement_id=st.id),
-          'from_text',s.role='context')
-          order by s.created_at,st.created_at) filter (where st.id is not null),'[]') as evidence
-        from insights i left join insight_evidence ie on ie.insight_id=i.id left join statements st on st.id=ie.statement_id left join sources s on s.id=st.source_id
-        where i.project_id=${params.id} group by i.id order by i.created_at,i.id`
-        // Before db/011_insights.sql is applied there are simply no insights.
-        .catch((e:unknown)=>{if((e as {code?:string})?.code==='42P01')return [] as Insight[];throw e}),
+      sql<{id:string;title:string;status:string;contributor_label:string|null;created_at:string;analysis:unknown;mime_type:string|null;kind:string;positions:number}[]>`
+        select s.id,s.title,s.status,s.contributor_label,s.created_at,s.analysis,s.mime_type,s.kind,(select count(*)::int from positions p where p.source_id=s.id) as positions
+        from sources s where s.project_id=${params.id} and s.role='contribution' order by s.created_at desc limit 150`,
+      // source_count is RECORDINGS only; positions counts every position with the tag, context documents included.
+      sql<{name:string;positions:number;source_count:number}[]>`select t.name,count(distinct p.id)::int as positions,
+        count(distinct p.source_id) filter (where so.role='contribution')::int as source_count
+        from tags t join position_tags x on x.tag_id=t.id join positions p on p.id=x.position_id join sources so on so.id=p.source_id
+        where t.project_id=${params.id} group by t.id order by source_count desc,positions desc,t.name limit 60`,
+      sql<{relation:string|null;n:number}[]>`select relation,count(*)::int as n from position_pairs where project_id=${params.id} group by relation`,
       sql<ContextDoc[]>`select id,title,kind,status,size_bytes::int as size_bytes,created_at,analysis from sources where project_id=${params.id} and role='context' order by created_at desc`
     ]);
-    // A recording is stale when it was analysed by another model or another version of that model's analysis prompt.
-    const modelId=await getActiveModel(sql);const curVersion=(await loadPrompts(sql,modelId)).versions.analysis_system??0;
+    // A recording is stale when its positions came from an older version of the extraction (worker/src/positions.ts).
     const marked=sources.map(s=>{
-      const a=(s.analysis&&typeof s.analysis==='object'?s.analysis:{}) as {model?:string;promptVersions?:Record<string,number>};
-      return {...s,stale:s.status==='ready'&&(a.model!==modelId||(a.promptVersions?.analysis_system??0)!==curVersion)};
+      const a=(s.analysis&&typeof s.analysis==='object'?s.analysis:{}) as {version?:string};
+      return {...s,stale:s.status==='ready'&&a.version!==POSITIONS_VERSION};
     });
+    const count=(r:string|null)=>relations.find(x=>x.relation===r)?.n??0;
+    const stats={positions:marked.reduce((n,s)=>n+s.positions,0),tags:tags.length,
+      equivalent:count('equivalent'),agrees:count('agrees'),contradicts:count('contradicts'),unjudged:count(null)};
     const [g]=await sql<{phone_greeting_key:string|null;phone_greeting_mime:string|null;phone_greeting_url:string|null;phone_greeting_updated_at:Date|null}[]>`select phone_greeting_key,phone_greeting_mime,phone_greeting_url,phone_greeting_updated_at from projects where id=${params.id}`;
     const greeting={uploaded:!!g?.phone_greeting_key,externalUrl:g?.phone_greeting_url??null,version:g?.phone_greeting_updated_at?.getTime()??0};
-    return {project,sources:marked,themes:themes.map(th=>({...th,insights:insights.filter(i=>i.theme_id===th.id)})),highlights,report:reports[0]??null,greeting,contextDocs,userEmail:u.email};
+    return {project,sources:marked,tags,stats,greeting,contextDocs};
   } finally {await sql.end({timeout:1});}
 };
 
 export const actions:Actions={
-  setMode:async({request,params,locals,url,platform})=>{
-    const u=requireAdmin(locals,url,platform);
-    const mode=String((await request.formData()).get('capture_mode')??'');
-    if(!isCaptureMode(mode))return fail(400,{message:'Invalid recording mode'});
-    const sql=connect(platform);
-    try{
-      await requireProjectAccess(sql,params.id,u.id);
-      await sql`update projects set capture_mode=${mode} where id=${params.id}`;
-      return {modeSaved:mode};
-    }finally{await sql.end({timeout:1});}
-  },
   triggerProcessing:async({params,locals,url,platform})=>{
     const u=requireAdmin(locals,url,platform);const sql=connect(platform);
     try{await requireProjectAccess(sql,params.id,u.id)}finally{await sql.end({timeout:1})}
@@ -170,28 +143,9 @@ export const actions:Actions={
       const rows=await sql<{media_key:string|null}[]>`delete from sources where id=${id} and project_id=${params.id} and role='context' returning media_key`;
       if(!rows.length)return fail(404,{message:'Document not found'});
       if(rows[0].media_key)await mediaBucket(platform).delete(rows[0].media_key).catch(()=>{});
-      // Its statements went with it. Drop the themes and insights that were left with no evidence; the rest are re-derived
-      // (their basis changed) the next time an interview or document finishes, or by `npm run themes:rebuild`.
-      await sql`delete from themes t where t.project_id=${params.id} and not exists (select 1 from statement_themes x where x.theme_id=t.id)`;
-      await sql`delete from insights i where i.project_id=${params.id} and not exists (select 1 from insight_evidence e where e.insight_id=i.id)`;
+      // Its positions and their pairs went with it. Drop tags nothing uses any more.
+      await sql`delete from tags t where t.project_id=${params.id} and not exists (select 1 from position_tags x where x.tag_id=t.id)`;
       return {contextRemoved:id};
-    }finally{await sql.end({timeout:1});}
-  },
-  // Sends the project report (numbers, top themes, top insights of the leading themes) to one address, in the sender's language.
-  emailReport:async({request,params,locals,url,platform})=>{
-    const u=requireAdmin(locals,url,platform);
-    const to=z.email().max(254).safeParse(String((await request.formData()).get('email')??'').trim());
-    if(!to.success)return fail(400,{reportError:'badEmail'});
-    const cfg=config(platform);
-    if(!cfg.resendKey)return fail(503,{reportError:'notConfigured'});
-    const sql=connect(platform);
-    try{
-      const project=await requireProjectAccess(sql,params.id,u.id);
-      const data=await loadReport(sql,project,`${cfg.publicOrigin??url.origin}/dashboard/projects/${project.id}`);
-      const mail=renderReport(data,(key,p)=>translate(locals.locale,key,p));
-      const {error:sendError}=await new Resend(cfg.resendKey).emails.send({from:cfg.emailFrom??'Denkstelle <onboarding@resend.dev>',to:to.data,subject:mail.subject,text:mail.text,html:mail.html});
-      if(sendError){console.error('[report] email failed',sendError);return fail(502,{reportError:'failed'});}
-      return {reportSent:to.data};
     }finally{await sql.end({timeout:1});}
   },
   reprocess:async({request,params,locals,url,platform})=>{
@@ -202,7 +156,8 @@ export const actions:Actions={
     try{
       await requireProjectAccess(sql,params.id,u.id);
       const done=await sql.begin(async tx=>{
-        const r=await tx`update sources set status='uploaded',updated_at=now() where id=${id} and project_id=${params.id} and status='ready' returning id`;
+        // The transcript is kept: the job reuses it and only re-extracts positions and relations.
+        const r=await tx`update sources set status='uploaded',updated_at=now() where id=${id} and project_id=${params.id} and role='contribution' and status='ready' returning id`;
         if(!r.length)return false;
         await tx`insert into processing_jobs(source_id,kind,status) values(${id},'transcribe_and_ingest','queued')`;
         return true;
@@ -210,26 +165,6 @@ export const actions:Actions={
       if(!done)return fail(409,{message:'Recording is not ready, or does not belong to this project'});
       await notifyJobs(platform,'upload');
       return {reprocessed:id};
-    }finally{await sql.end({timeout:1});}
-  },
-  approveHighlight:async({request,params,locals,url,platform})=>{
-    const u=requireAdmin(locals,url,platform);
-    const form=await request.formData();const id=String(form.get('highlightId')??'');
-    if(!/^[a-f0-9-]{36}$/i.test(id))return fail(400,{message:'Invalid highlight ID'});
-    const sql=connect(platform);
-    try{
-      await requireProjectAccess(sql,params.id,u.id);
-      const rows=await sql<{id:string}[]>`select h.id from highlights h join sources s on s.id=h.source_id
-        left join source_permissions p on p.source_id=s.id and p.purpose='public_excerpt'
-        left join highlight_permissions hp on hp.highlight_id=h.id and hp.purpose='public_excerpt'
-        where coalesce(hp.allowed,p.allowed,false) and h.id=${id} and s.project_id=${params.id} and h.status='suggested' limit 1`;
-      if(!rows.length)return fail(403,{message:'Public excerpt permission or suggested highlight missing'});
-      await sql`update highlights set status='approved' where id=${id}`;
-      // Rendering is automatic from here: queue the job (a double click cannot queue two) and wake the worker.
-      await sql`insert into processing_jobs(source_id,kind,highlight_id,status)
-        select h.source_id,'render_highlight',h.id,'queued' from highlights h where h.id=${id} on conflict do nothing`;
-      await notifyJobs(platform,'approve');
-      return {approved:id};
     }finally{await sql.end({timeout:1});}
   }
 };

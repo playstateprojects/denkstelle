@@ -2,7 +2,7 @@
  * "go look". If sending fails (or the binding is absent in local dev) the job stays queued and the processor's
  * 5-minute cron sweep picks it up, so a failure here must never fail the user's request.
  */
-export async function notifyJobs(platform: Readonly<App.Platform> | undefined, kind: 'upload' | 'approve' | 'reel') {
+export async function notifyJobs(platform: Readonly<App.Platform> | undefined, kind: 'upload') {
   const queue = platform?.env?.JOBS;
   if (!queue) return;
   try {

@@ -32,6 +32,9 @@ before(async()=>{
   await sql.unsafe(`create table reels(id uuid primary key default gen_random_uuid(),status text,error text)`);
   const reels=await readFile(new URL('../../db/007_reels.sql',import.meta.url),'utf8');
   await sql.unsafe(reels.slice(reels.indexOf('-- Reel jobs belong'),reels.indexOf('alter table reels enable')));
+  // The job-queue half of 017_positions.sql: highlight/reel columns go, only transcription and context jobs remain.
+  const simplified=await readFile(new URL('../../db/017_positions.sql',import.meta.url),'utf8');
+  await sql.unsafe(simplified.slice(simplified.indexOf('-- Only transcription and context jobs remain.'),simplified.indexOf('-- Recording is audio only')));
 });
 after(async()=>{
   if(!url)return;
@@ -41,13 +44,13 @@ after(async()=>{
 beforeEach(async()=>{if(url)await sql`truncate sources cascade`;});
 
 async function source(status='uploaded'){const [s]=await sql<{id:string}[]>`insert into sources(status) values(${status}) returning id`;return s.id;}
-async function job(sourceId:string,kind:JobKind='transcribe_and_ingest',extra:{highlight?:string;createdAgo?:number}={}){
-  const [j]=await sql<{id:string}[]>`insert into processing_jobs(source_id,kind,highlight_id,created_at)
-    values(${sourceId},${kind},${extra.highlight??null},now()-make_interval(secs=>${extra.createdAgo??0})) returning id`;
+async function job(sourceId:string,kind:JobKind='transcribe_and_ingest',extra:{createdAgo?:number}={}){
+  const [j]=await sql<{id:string}[]>`insert into processing_jobs(source_id,kind,created_at)
+    values(${sourceId},${kind},now()-make_interval(secs=>${extra.createdAgo??0})) returning id`;
   return j.id;
 }
 const status=async(id:string)=>(await sql<{status:string;attempts:number;error:string|null;run_after:Date}[]>`select status,attempts,error,run_after from processing_jobs where id=${id}`)[0];
-const handlers=(fn:Handler):Record<JobKind,Handler>=>({transcribe_and_ingest:fn,render_highlight:fn,compose_reel:fn,render_reel:fn,ingest_context:fn});
+const handlers=(fn:Handler):Record<JobKind,Handler>=>({transcribe_and_ingest:fn,ingest_context:fn});
 
 test('claims the oldest due job first and marks it running',{skip},async()=>{
   const s=await source();const newer=await job(s,'transcribe_and_ingest',{createdAgo:10}),older=await job(s,'transcribe_and_ingest',{createdAgo:60});
@@ -103,22 +106,6 @@ test('a PermanentError is never retried',{skip},async()=>{
   const s=await source();const j=await job(s);
   assert.equal(await runJob(sql,(await claimJob(sql))!,handlers(async()=>{throw new PermanentError('no consent');})),'failed');
   assert.equal((await status(j)).status,'failed');assert.equal((await status(j)).attempts,1);
-});
-
-test('a permanently failed render marks the highlight failed',{skip},async()=>{
-  const s=await source('ready');const [h]=await sql<{id:string}[]>`insert into highlights(source_id) values(${s}) returning id`;
-  const j=await job(s,'render_highlight',{highlight:h.id});
-  assert.equal(await runJob(sql,(await claimJob(sql))!,handlers(async()=>{throw new PermanentError('No publication permission');})),'failed');
-  assert.equal((await sql`select status from highlights where id=${h.id}`)[0].status,'failed');
-  assert.equal((await status(j)).status,'failed');
-});
-
-test('approving twice cannot queue two render jobs',{skip},async()=>{
-  const s=await source('ready');const [h]=await sql<{id:string}[]>`insert into highlights(source_id) values(${s}) returning id`;
-  const enqueue=()=>sql`insert into processing_jobs(source_id,kind,highlight_id,status)
-    select h.source_id,'render_highlight',h.id,'queued' from highlights h where h.id=${h.id} on conflict do nothing`;
-  await enqueue();await enqueue();
-  assert.equal((await sql`select count(*)::int as n from processing_jobs where highlight_id=${h.id}`)[0].n,1);
 });
 
 test('reapStuck requeues crashed jobs, fails exhausted ones, and leaves fresh ones alone',{skip},async()=>{

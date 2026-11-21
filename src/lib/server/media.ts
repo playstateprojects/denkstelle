@@ -5,7 +5,8 @@ export function mediaBucket(platform?:Readonly<App.Platform>) {
   return bucket;
 }
 export const maxVideoBytes=60*1024*1024;
-export const captureModes=['video','audio','either'] as const;
+// Audio only. The database still allows 'video' and 'either' for old rows; nothing new uses them.
+export const captureModes=['audio'] as const;
 export type CaptureMode=(typeof captureModes)[number];
 export const isCaptureMode=(x:unknown):x is CaptureMode=>captureModes.includes(x as CaptureMode);
 export function validVideoMime(mime:string) {

@@ -12,7 +12,7 @@ export const PUT:RequestHandler=async({request,params,platform})=>{
   if(!request.body)return json({error:'Empty upload'},{status:400});
   const sql=connect(platform);
   try {
-    const rows=await sql<{id:string;project_id:string;receipt_token_hash:string;status:string;kind:string}[]>`select id,project_id,receipt_token_hash,status,kind from sources where id=${params.id} and kind in ('interview_video','audio') limit 1`;
+    const rows=await sql<{id:string;project_id:string;receipt_token_hash:string;status:string;kind:string}[]>`select id,project_id,receipt_token_hash,status,kind from sources where id=${params.id} and kind='audio' limit 1`;
     const s=rows[0];if(!s||!constantTimeEqual(s.receipt_token_hash,await sha256(code)))return json({error:'Unauthorized'},{status:401});
     if(s.status!=='awaiting_upload')return json({error:'Already uploaded'},{status:409});
     // The recording kind was fixed (and checked against the project's capture mode) in /api/public/start.

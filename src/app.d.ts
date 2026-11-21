@@ -18,7 +18,7 @@ declare global {
           delete(key:string):Promise<void>;
         };
         // Cloudflare Queue that wakes the processing worker (see processor/). Optional: absent in local dev.
-        JOBS?: { send(message: { kind: 'upload' | 'approve' | 'reel' }): Promise<void> };
+        JOBS?: { send(message: { kind: 'upload' }): Promise<void> };
         // Service binding to denkstelle-processor. Optional: absent in local dev.
         PROCESSOR_API?: { fetch(input: string, init?: { method?: string }): Promise<Response> };
         AI?: { run: (model: string, input: Record<string, unknown>) => Promise<unknown> };

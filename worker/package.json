@@ -3,7 +3,7 @@
   "private": true,
   "version": "0.1.0",
   "type": "module",
-  "description": "Processing container: FFmpeg + Whisper + DeepSeek ingest and highlight rendering",
+  "description": "Processing container: FFmpeg + Whisper transcription, position extraction and Jev relations",
   "scripts": {
     "start": "node --import tsx src/server.ts"
   },

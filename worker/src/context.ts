@@ -1,64 +1,25 @@
 /** ingest_context: the worker half of project context documents (sources with role 'context').
  *
- * 1. Embed the document's passages, so a recording's analysis can pull in the passages it is talking about (retrieveContext).
- * 2. If the document was added with "extract", read it in windows of consecutive passages and store what the text says
- *    as statements. They join the interviews' statements in the theme and insight passes, tagged as coming from the text.
+ * 1. Embed the document's passages, so a recording's extraction can pull in the passages it is talking about (retrieveContext).
+ * 2. If the document was added with "extract", read it in windows of consecutive passages and store the positions the text
+ *    puts forward, tagged like a speaker's. They join the graph as positions from a text, never counted as people.
  *
  * A book is hundreds of passages, so this is resumable: each job works for a time budget (well under the queue's
  * 30-minute reaper), commits progress after every window (`analysis.cursor`), then queues its own continuation.
- * Progress and the statements it produced are written in one transaction, so a crash never duplicates a window.
+ * Progress and the positions it produced are written in one transaction, so a crash never duplicates a window.
  */
-import {z} from 'zod';
 import type {Sql} from 'postgres';
-import {modelDef,llmComplete,parseJson,LlmError,type Env} from './models.ts';
 import {embeddings,vector} from './utils.ts';
-import {assignTopics} from './topic-match.ts';
-import {rebuildInsights} from './insights.ts';
-import {getActiveModel,loadPrompts,type Prompts} from './prompts.ts';
+import {analysisModel,extractFromPassages,checkSubstance,projectTags,storePositions} from './positions.ts';
+import {relateProject} from './relate.ts';
 import {PermanentError,type Job} from './queue.ts';
 
 /** Passages per extraction call: about 30,000 characters. */
 export const WINDOW=24;
-export const MAX_PER_WINDOW=15;
 const BUDGET_MS=10*60_000;
 
 export type Passage={id:string;sequence:number;page:number|null;text:string};
-export class ContextExtractError extends LlmError{}
-
-export function windowUser(i:{project:string;question:string;title:string;passages:Passage[]}):string{
- return `PROJECT: ${i.project}\nQUESTION: ${i.question}\nTEXT: ${i.title}\nPASSAGES WITH INDICES:\n${i.passages.map((p,n)=>`[${n}]${p.page?` (p.${p.page})`:''} ${p.text}`).join('\n')}\nReturn JSON.`;
-}
-
-const WindowOut=z.object({statements:z.array(z.object({
- text:z.string().min(8),
- passage_indexes:z.array(z.number().int().nonnegative()).default([])
-})).max(60)});
-
-/** The model proposes; code enforces. Citations are window-relative numbers mapped back to passage ids: unknown numbers
- * are dropped, a statement left with no passage is dropped, duplicates collapse, and the window is capped. */
-export function groundWindow(raw:unknown,passages:Passage[]):{text:string;passageIds:string[]}[]{
- const parsed=WindowOut.safeParse(raw);
- if(!parsed.success)throw new ContextExtractError(`reference text JSON does not match the expected shape: ${parsed.error.issues.slice(0,3).map(x=>`${x.path.join('.')||'(root)'}: ${x.message}`).join('; ')}`);
- const seen=new Set<string>(),out:{text:string;passageIds:string[]}[]=[];
- for(const s of parsed.data.statements){
-  const passageIds=[...new Set(s.passage_indexes)].filter(n=>n<passages.length).map(n=>passages[n].id);
-  const text=s.text.trim().slice(0,500),key=text.toLowerCase();
-  if(!passageIds.length||seen.has(key))continue;
-  seen.add(key);out.push({text,passageIds});
-  if(out.length>=MAX_PER_WINDOW)break;
- }
- return out;
-}
-
-export async function extractWindow(env:Env,modelId:string,prompts:Prompts,input:{project:string;question:string;title:string;passages:Passage[]}){
- const def=modelDef(modelId);if(!def)throw new ContextExtractError(`Unknown model "${modelId}"`);
- const out=await llmComplete(def,env,{system:prompts.text('context_system'),user:windowUser(input),temperature:prompts.number('analysis_temperature')});
- let json:unknown;
- try{json=parseJson(out.raw)}catch{throw new ContextExtractError(`${def.label} did not return valid JSON`,out.raw,out.ms)}
- return groundWindow(json,input.passages);
-}
-
-type State={chars?:number;chunks?:number;pages?:number;extract?:boolean;cursor?:number;statements?:number;done?:boolean};
+type State={chars?:number;chunks?:number;pages?:number;extract?:boolean;cursor?:number;positions?:number;done?:boolean};
 
 export async function ingestContext(sql:Sql,job:Job):Promise<void>{
  if(!job.source_id)throw new PermanentError('ingest_context job has no source');
@@ -86,23 +47,23 @@ export async function ingestContext(sql:Sql,job:Job):Promise<void>{
   await sql.begin(async tx=>{for(let i=0;i<rows.length;i++)await tx`update source_segments set embedding=${vector(vectors[i])}::vector where id=${rows[i].id}`});
  }
 
- // 2. Statements from the text itself.
+ // 2. Positions from the text itself.
  if(state.extract&&!state.done){
-  const modelId=await getActiveModel(sql);const prompts=await loadPrompts(sql,modelId);
+  const modelId=analysisModel(process.env);
+  // A fresh read (cursor 0) replaces whatever an earlier read stored.
+  if(!state.cursor)await sql`delete from positions where source_id=${src.id}`;
   for(;;){
    const cursor=state.cursor??0;
    const passages=await sql<Passage[]>`select id,sequence,page_number as page,text from source_segments where source_id=${src.id} and sequence>=${cursor} order by sequence limit ${WINDOW}`;
    if(!passages.length)break;
    if(Date.now()>deadline)return later();
-   const found=await extractWindow(process.env,modelId,prompts,{project:src.project_title,question:src.question,title:src.title,passages});
-   const vectors=await embeddings(found.map(f=>f.text));
-   const next:State={...state,cursor:passages[passages.length-1].sequence+1,statements:(state.statements??0)+found.length};
+   const found=await extractFromPassages(process.env,modelId,{project:src.project_title,question:src.question,title:src.title,passages,existingTags:await projectTags(sql,src.project_id)});
+   const {kept}=await checkSubstance(process.env,src.question,found);
+   const vectors=await embeddings(kept.map(f=>f.text));
+   const next:State={...state,cursor:passages[passages.length-1].sequence+1,positions:(state.positions??0)+kept.length};
    await sql.begin(async tx=>{
-    for(let i=0;i<found.length;i++){
-     const [row]=await tx<{id:string}[]>`insert into statements(project_id,source_id,text,embedding,model_version)
-      values(${src.project_id},${src.id},${found[i].text},${vector(vectors[i])}::vector,${modelId}) returning id`;
-     for(const pid of found[i].passageIds)await tx`insert into statement_evidence(statement_id,segment_id) values(${row.id},${pid}) on conflict do nothing`;
-    }
+    await storePositions(tx,{projectId:src.project_id,sourceId:src.id,modelId,
+     items:kept.map((p,i)=>({text:p.text,quote:p.quote,segmentIds:p.segmentIndexes.map(n=>passages[n].id),tags:p.tags,substance:p.substance,embedding:vectors[i]}))});
     await tx`update sources set analysis=${tx.json(next)},updated_at=now() where id=${src.id}`;
    });
    Object.assign(state,next);
@@ -111,19 +72,16 @@ export async function ingestContext(sql:Sql,job:Job):Promise<void>{
 
  state.done=true;
  await sql`update sources set status='ready',analysis=${sql.json(state)},updated_at=now() where id=${src.id}`;
- // Like an interview, a finished document has its statements placed in themes and the touched themes' insights re-derived.
- // A failure here must not fail the job: a retry would redo nothing useful, and `npm run themes:assign` repairs it.
- if(state.statements){
+ // Like a recording, a finished document's positions are related to the rest. A failure here must not fail the job.
+ if(state.positions){
   try{
-   const modelId=await getActiveModel(sql);const prompts=await loadPrompts(sql,modelId);
-   const t=await assignTopics(sql,process.env,modelId,prompts,src.project_id);
-   for(const f of t.failed)console.error(`Statement ${f.statement} not placed in a theme; \`npm run themes:assign\` retries:`,f.error);
-   const r=await rebuildInsights(sql,process.env,modelId,prompts,src.project_id);
-   for(const f of r.failed)console.error(`Insights for theme "${f.theme}" failed; \`npm run themes:assign -- <projectId> --insights\` retries:`,f.error);
-  }catch(e){console.error('Theme assignment failed; the document is ready, run `npm run themes:assign`:',e instanceof Error?e.message:e)}
+   const r=await relateProject(sql,process.env,src.project_id);
+   if(r.failed.length)console.error(`${r.failed.length} pair(s) not judged; \`npm run positions:relate -- ${src.project_id}\` retries. First error:`,r.failed[0].error);
+  }catch(e){console.error('Relating failed; the document is ready, run `npm run positions:relate`:',e instanceof Error?e.message:e)}
  }
- console.log('Context ready',src.id,state.chunks,'passages',state.statements??0,'statements');
+ console.log('Context ready',src.id,state.chunks,'passages',state.positions??0,'positions');
 }
+
 
 export type ContextHit={id:string;label:string;text:string;dist:number};
 /** The closest distinct passages, best first, within a character budget. Pure. */

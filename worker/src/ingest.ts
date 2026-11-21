@@ -1,4 +1,12 @@
-/** transcribe_and_ingest: FFmpeg audio extraction, Whisper, statement extraction, embeddings, then project themes and theme insights.
+/** transcribe_and_ingest: one recording, start to finish.
+ *
+ *   1. transcript   FFmpeg -> Whisper -> source_segments. The transcript is the source of truth; if the source already has one
+ *                   (a reprocess, or `npm run positions:rebuild`), it is reused and Whisper is not called again.
+ *   2. positions    meaningful claims and viewpoints, each citing its segments (positions.ts)
+ *   3. tags         1 to 3 per position, from the project's shared vocabulary (same LLM call, normalised in code)
+ *   4. relations    Jev judges each new position against its nearest neighbours (relate.ts)
+ *   5. neighbours   the nearest-neighbour edges themselves (relate.ts, same pass)
+ *
  * Runs OUTSIDE the SvelteKit Worker (FFmpeg is needed): in the container, or locally via `npm run process:once`.
  * Claiming, retries and job/source status transitions live in queue.ts; this file only does the work and throws on failure.
  */
@@ -6,11 +14,9 @@ import {readFile,rm} from 'node:fs/promises';
 import {join,extname} from 'node:path';
 import type {Sql} from 'postgres';
 import {downloadObject,tempWorkspace,ffmpeg,cloudflareAI,embeddings,vector} from './utils.ts';
-import {analyze} from './analysis.ts';
-import {assignTopics} from './topic-match.ts';
-import {rebuildInsights} from './insights.ts';
 import {retrieveContext} from './context.ts';
-import {getActiveModel,loadPrompts} from './prompts.ts';
+import {analysisModel,extractFromTranscript,checkSubstance,projectTags,storePositions,pruneTags,POSITIONS_VERSION} from './positions.ts';
+import {relateProject} from './relate.ts';
 import {PermanentError,type Job} from './queue.ts';
 
 function parseVtt(vtt:string){
@@ -29,80 +35,81 @@ function normalizeSegments(result:any):Segment[]{
  .filter((s:Segment)=>s.text&&Number.isFinite(s.start_ms)&&Number.isFinite(s.end_ms)&&s.end_ms>s.start_ms);
 }
 
+type Stored={id:string;text:string;embedding:number[]};
+
+/** Whisper the recording into source_segments, or return the transcript already stored. */
+async function transcript(sql:Sql,sourceId:string,mediaKey:string):Promise<Stored[]>{
+ const existing=await sql<{id:string;text:string;embedding:string|null}[]>`select id,text,embedding::text from source_segments where source_id=${sourceId} order by sequence`;
+ if(existing.length){
+  const missing=existing.filter(s=>!s.embedding);
+  const vectors=await embeddings(missing.map(s=>s.text));
+  for(let i=0;i<missing.length;i++)await sql`update source_segments set embedding=${vector(vectors[i])}::vector where id=${missing[i].id}`;
+  const byId=new Map(missing.map((s,i)=>[s.id,vectors[i]]));
+  return existing.map(s=>({id:s.id,text:s.text,embedding:byId.get(s.id)??JSON.parse(s.embedding!)}));
+ }
+ let tmp='';
+ try{
+  // `original` may be any audio file or a legacy video; `-vn` drops any video stream.
+  tmp=await tempWorkspace();const original=join(tmp,`original${extname(mediaKey)}`);const audio=join(tmp,'speech.mp3');
+  await downloadObject(mediaKey,original);
+  await ffmpeg('-i',original,'-vn','-ac','1','-ar','16000','-c:a','libmp3lame','-b:a','48k',audio);
+  const data=await readFile(audio);
+  const result=await cloudflareAI('@cf/openai/whisper-large-v3-turbo',{audio:data.toString('base64'),task:'transcribe'});
+  const segments=normalizeSegments(result);
+  if(!segments.length)throw new Error('Whisper returned no timed segments; refusing to invent timestamps');
+  const vectors=await embeddings(segments.map(s=>s.text));
+  return await sql.begin(async tx=>{
+   const out:Stored[]=[];
+   for(let i=0;i<segments.length;i++){
+    const s=segments[i];
+    const [row]=await tx<{id:string}[]>`insert into source_segments(source_id,sequence,start_ms,end_ms,text,embedding)
+     values(${sourceId},${i},${s.start_ms},${s.end_ms},${s.text},${vector(vectors[i])}::vector) returning id`;
+    out.push({id:row.id,text:s.text,embedding:vectors[i]});
+   }
+   return out;
+  });
+ }finally{if(tmp)await rm(tmp,{recursive:true,force:true});}
+}
+
 export async function ingest(sql:Sql,job:Job):Promise<void>{
- const [source]=await sql<{media_key:string;mime_type:string;project_id:string;status:string;question:string;title:string;contributor_label:string|null}[]>`
-  select s.media_key,s.mime_type,s.project_id,s.status,s.contributor_label,p.question,p.title
+ const [source]=await sql<{media_key:string|null;project_id:string;status:string;question:string;title:string;contributor_label:string|null}[]>`
+  select s.media_key,s.project_id,s.status,s.contributor_label,p.question,p.title
   from sources s join projects p on p.id=s.project_id where s.id=${job.source_id}`;
  if(!source)throw new PermanentError('Source no longer exists');
  if(source.status!=='uploaded')throw new PermanentError(`Source is "${source.status}", expected "uploaded"`);
+ if(!source.media_key)throw new PermanentError('Source has no media');
  await sql`update sources set status='processing',updated_at=now() where id=${job.source_id}`;
- let tmp='';
+
+ // 1. Transcript.
+ const segments=await transcript(sql,job.source_id!,source.media_key);
+
+ // 2 + 3. Positions and tags. The closest passages of the project's context documents go in as background; failing to find
+ // any must never fail the recording.
+ const modelId=analysisModel(process.env);
+ const background=await retrieveContext(sql,source.project_id,segments.map(s=>s.embedding)).catch(e=>{console.error('Context retrieval failed; extracting without it:',e instanceof Error?e.message:e);return []});
+ const extracted=await extractFromTranscript(process.env,modelId,{project:source.title,question:source.question,speakerName:source.contributor_label??undefined,
+  segments:segments.map(s=>s.text),context:background,existingTags:await projectTags(sql,source.project_id)});
+ // Jev drops the empty and generic ones. If Jev is down the job fails and retries: better late than unfiltered.
+ const {kept,dropped}=await checkSubstance(process.env,source.question,extracted.positions);
+ const vectors=await embeddings(kept.map(p=>p.text));
+
+ // Reprocessing replaces this source's positions (their pairs cascade), never its transcript or media.
+ await sql.begin(async tx=>{
+  await tx`delete from positions where source_id=${job.source_id}`;
+  await storePositions(tx,{projectId:source.project_id,sourceId:job.source_id!,modelId,
+   items:kept.map((p,i)=>({text:p.text,quote:p.quote,segmentIds:p.segmentIndexes.map(n=>segments[n].id),tags:p.tags,substance:p.substance,embedding:vectors[i]}))});
+  await tx`update sources set status='ready',title=coalesce(nullif(${extracted.title},''),title),
+   analysis=${tx.json({title:extracted.title,summary:extracted.summary,positions:kept.length,dropped:dropped.map(d=>({text:d.text,substance:d.substance})),
+    segments:segments.length,contextPassages:background.length,model:modelId,version:POSITIONS_VERSION})},
+   processing_model=${`whisper-large-v3-turbo + ${modelId}`},updated_at=now() where id=${job.source_id}`;
+ });
+ await pruneTags(sql,source.project_id);
+
+ // 4 + 5. Relations and neighbours, project-wide. A failure here must not fail the job (a retry would redo the extraction);
+ // unjudged pairs are picked up by the next run or by `npm run positions:relate -- <projectId>`.
  try{
-   // `original` is a video (interview_video) or audio-only (browser audio, device WAV) file; `-vn` drops any video stream, so no video is required.
-   tmp=await tempWorkspace();const original=join(tmp,`original${extname(source.media_key)}`);const audio=join(tmp,'speech.mp3');
-   await downloadObject(source.media_key,original);
-   await ffmpeg('-i',original,'-vn','-ac','1','-ar','16000','-c:a','libmp3lame','-b:a','48k',audio);
-   const data=await readFile(audio);
-   // Cloudflare Whisper supports an audio base64 input; MP3 is demuxed, never raw video bytes.
-   const transcription=await cloudflareAI('@cf/openai/whisper-large-v3-turbo',{audio:data.toString('base64'),task:'transcribe'});
-   const segments=normalizeSegments(transcription);
-   if(!segments.length)throw new Error('Whisper returned no timed segments; refusing to invent timestamps');
-   // The model and its prompts are chosen in /admin/prompts; each model has its own prompt versions.
-   const modelId=await getActiveModel(sql);const prompts=await loadPrompts(sql,modelId);
-   // Segments are embedded first: the closest passages of the project's reference text (if it has one) go into the analysis as background.
-   // Failing to find any must never fail the interview.
-   const segmentVectors=await embeddings(segments.map(s=>s.text));
-   const background=await retrieveContext(sql,source.project_id,segmentVectors).catch(e=>{console.error('Context retrieval failed; analysing without it:',e instanceof Error?e.message:e);return []});
-   const {extracted}=await analyze(process.env,modelId,prompts,{title:source.title,question:source.question,speakerName:source.contributor_label??undefined,texts:segments.map(s=>s.text),context:background});
-   const cleaned=extracted.statements.map(s=>({...s,segment_indexes:[...new Set(s.segment_indexes)].filter(i=>i<segments.length)})).filter(s=>s.segment_indexes.length);
-   const statementVectors=await embeddings(cleaned.map(s=>s.text));
-   // Reruns of the same source replace its derived analysis, never the original video.
-   await sql`delete from highlights where source_id=${job.source_id} and status='suggested'`;
-   await sql`delete from statements where source_id=${job.source_id}`;
-   await sql`delete from source_segments where source_id=${job.source_id}`;
-   const ids:string[]=[];
-   for(let i=0;i<segments.length;i++){
-     const s=segments[i];const rows=await sql<{id:string}[]>`insert into source_segments(source_id,sequence,start_ms,end_ms,text,embedding)
-       values(${job.source_id},${i},${s.start_ms},${s.end_ms},${s.text},${vector(segmentVectors[i])}::vector) returning id`;
-     ids.push(rows[0].id);
-   }
-   for(let i=0;i<cleaned.length;i++){
-     const claim=cleaned[i];const [statement]=await sql<{id:string}[]>`insert into statements(project_id,source_id,text,embedding,model_version)
-       values(${source.project_id},${job.source_id},${claim.text},${vector(statementVectors[i])}::vector,${modelId}) returning id`;
-     for(const index of claim.segment_indexes)await sql`insert into statement_evidence(statement_id,segment_id) values(${statement.id},${ids[index]}) on conflict do nothing`;
-   }
-   // Create one montage proposal from up to three authentic, non-overlapping excerpts.
-   const proposed:{start_ms:number;end_ms:number;title:string;reason:string}[]=[];
-   let totalMs=0;
-   for(const h of extracted.highlights){
-     const start=segments[h.start_segment],end=segments[h.end_segment];
-     if(!start||!end||end.end_ms<=start.start_ms||end.end_ms-start.start_ms>60000)continue;
-     const ms=end.end_ms-start.start_ms;if(totalMs+ms>90000)continue;
-     proposed.push({start_ms:start.start_ms,end_ms:end.end_ms,title:h.title.slice(0,160),reason:h.reason.slice(0,500)});
-     totalMs+=ms;if(proposed.length>=3)break;
-   }
-   if(proposed.length){
-     const low=Math.min(...proposed.map(h=>h.start_ms)),high=Math.max(...proposed.map(h=>h.end_ms));
-     await sql`insert into highlights(source_id,title,reason,start_ms,end_ms,clips,status)
-       values(${job.source_id},'Die besten Gedanken',${proposed.map(p=>p.reason).join(' / ').slice(0,500)},${low},${high},${sql.json(proposed)},'suggested')`;
-   }
-   const newTitle=extracted.title.trim().slice(0,120);
-   await sql`update sources set status='ready',title=coalesce(nullif(${newTitle},''),title),analysis=${sql.json({title:newTitle,summary:extracted.summary,statements:cleaned.length,segments:segments.length,contextPassages:background.length,model:modelId,promptVersions:prompts.versions})},processing_model=${'whisper-large-v3-turbo + '+modelId},updated_at=now() where id=${job.source_id}`;
-   // Themes are shared threads across ALL interviews: each new statement gets 1 to 3 topics, each matched to an existing theme (Jev scores the match) or starting one (worker/src/topic-match.ts).
-   // A failure here must not fail the job: a retry would redo the whole transcription. Unplaced statements are picked up by the
-   // next run, or by `npm run themes:assign -- <projectId>`.
-   // Insights are derived from each theme's statements, so they follow the themes; only themes whose statements changed are redone.
-   try{
-     const t=await assignTopics(sql,process.env,modelId,prompts,source.project_id);
-     for(const f of t.failed)console.error(`Statement ${f.statement} not placed in a theme; \`npm run themes:assign\` retries:`,f.error);
-     const r=await rebuildInsights(sql,process.env,modelId,prompts,source.project_id);
-     for(const f of r.failed)console.error(`Insights for theme "${f.theme}" failed; \`npm run themes:assign -- <projectId> --insights\` retries:`,f.error);
-   }catch(e){console.error('Theme assignment failed; interview is ready, run `npm run themes:assign`:',e instanceof Error?e.message:e)}
-   // Deterministic aggregates, never fabricate agreement/contestation from raw counts.
-   const counts=await sql<{name:string;mentions:number}[]>`select t.name,count(distinct st.source_id)::int as mentions from themes t join statement_themes x on x.theme_id=t.id join statements st on st.id=x.statement_id where t.project_id=${source.project_id} group by t.id order by mentions desc limit 20`;
-   const total=await sql<{n:number}[]>`select count(*)::int as n from sources where project_id=${source.project_id} and status='ready' and role='contribution'`;
-   const report={sourceCount:total[0]?.n??0,commonThemes:counts,latestSourceSummary:extracted.summary,agreementNotes:'Theme frequency is not evidence of agreement; review the original statements.',generatedAt:new Date().toISOString()};
-   await sql`insert into project_reports(project_id,report,model_version) values(${source.project_id},${sql.json(report)},'deterministic-v1')`;
-   console.log('Processed',job.source_id,segments.length,'segments',cleaned.length,'statements');
- }finally{if(tmp)await rm(tmp,{recursive:true,force:true});}
+  const r=await relateProject(sql,process.env,source.project_id);
+  if(r.failed.length)console.error(`${r.failed.length} pair(s) not judged; \`npm run positions:relate -- ${source.project_id}\` retries. First error:`,r.failed[0].error);
+  console.log('Processed',job.source_id,segments.length,'segments',kept.length,'positions',`(${dropped.length} dropped)`,r.judged,'pairs judged');
+ }catch(e){console.error('Relating failed; the recording is ready, run `npm run positions:relate`:',e instanceof Error?e.message:e)}
 }
