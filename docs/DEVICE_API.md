@@ -67,6 +67,8 @@ If a POST times out and the device doesn't know whether it landed, `GET /api/dev
 
 ## Reference loop for a Pi
 
+A working Python client (button or Enter trigger, silence auto-stop, offline spool, systemd unit) lives in [`device/pi/`](../device/pi/README.md). The sketch below shows the same contract in bash.
+
 ```bash
 #!/bin/bash
 # Sketch: assumes ALSA tools, jq, curl; GPIO/hook-switch handling left out.

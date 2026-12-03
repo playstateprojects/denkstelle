@@ -1,0 +1,16 @@
+[Unit]
+Description=Denkstelle capture device
+Wants=network-online.target sound.target
+After=network-online.target sound.target
+
+[Service]
+EnvironmentFile=/etc/denkstelle/device.env
+ExecStart=/usr/bin/python3 -u /opt/denkstelle/denkstelle_device.py
+Restart=always
+RestartSec=3
+User=denkstelle
+SupplementaryGroups=audio gpio
+StandardInput=null
+
+[Install]
+WantedBy=multi-user.target
