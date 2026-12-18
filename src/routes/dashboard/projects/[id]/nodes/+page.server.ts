@@ -10,7 +10,7 @@ export const load:PageServerLoad=async({params,locals,url,platform})=>{
     const [positions,pairs]=await Promise.all([
       sql<{id:string;text:string;quote:string|null;source_id:string;source:string;speaker:string|null;from_text:boolean;tags:string[];start_ms:number|null;page:number|null}[]>`
         select p.id,p.text,p.quote,p.source_id,s.title as source,s.contributor_label as speaker,s.role='context' as from_text,
-          coalesce(array(select t.name from position_tags x join tags t on t.id=x.tag_id where x.position_id=p.id order by t.name),'{}') as tags,
+          coalesce((select json_agg(t.name order by t.name) from position_tags x join tags t on t.id=x.tag_id where x.position_id=p.id),'[]'::json) as tags,
           (select min(g.start_ms) from position_evidence e join source_segments g on g.id=e.segment_id where e.position_id=p.id) as start_ms,
           (select min(g.page_number) from position_evidence e join source_segments g on g.id=e.segment_id where e.position_id=p.id) as page
         from positions p join sources s on s.id=p.source_id
